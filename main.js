@@ -10,7 +10,7 @@
  * La date est toujours celle du jour (format JJ/MM/AAAA).
  */
 
-const { Plugin, PluginSettingTab, Setting, Notice, Modal } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, Notice, Modal, resolveSubpath } = require("obsidian");
 const path  = require("path");
 const fs    = require("fs");
 const os    = require("os");
@@ -315,12 +315,17 @@ class PandocTypstExportPlugin extends Plugin {
     const typeKey = String(meta.type || "").trim().toLowerCase().replace(/\s+/g, "_");
     const spec    = NOTE_TYPES[typeKey] || NOTE_TYPES._default;
 
-    // ── 3b. Supprimer le frontmatter du contenu passé à Pandoc ──────────
+    // ── 3b. Corps du document : frontmatter retiré, inclusions dépliées ──
     // Pandoc injecte automatiquement title/subtitle/date dans $body$ quand
     // il trouve des métadonnées YAML, ce qui double la page de titre et le
     // sommaire générés par obsidian.typ. On passe donc à Pandoc un fichier
     // dont le frontmatter est entièrement supprimé.
-    const bodyOnly = rawContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+    // Les notes incluses (![[note]], ![[note#Titre]], ![[note#^bloc]]) sont
+    // remplacées par leur contenu : la suite du traitement voit un document
+    // unique, comme si tout avait été rédigé dans la note maître.
+    const composed = await this.composeDocument(file, rawContent);
+    // Notes dont du contenu figure dans le PDF (maître + notes incluses).
+    const docPaths = composed.paths;
 
     // ── 3c. Largeur des colonnes des tableaux ───────────────────────────
     // Le calcul est désormais fait par obs-table() dans obsidian.typ, à partir
@@ -332,9 +337,9 @@ class PandocTypstExportPlugin extends Plugin {
     // Injection des rétroliens de section (« Référencé par … »). Non bloquant :
     // en cas d'échec, on exporte sans les rétroliens plutôt que de faire échouer
     // toute la conversion.
-    let bodyNorm = bodyOnly;
+    let bodyNorm = composed.lines.map((l) => l.text).join("\n");
     try {
-      bodyNorm = this.injectSectionBacklinks(bodyOnly, file, rawContent);
+      bodyNorm = this.injectSectionBacklinks(composed.lines, file);
     } catch (e) {
       console.error("[rfa-pdf-export] Injection des rétroliens impossible :", e);
     }
@@ -556,15 +561,24 @@ class PandocTypstExportPlugin extends Plugin {
     const resolveVaultFile = (linkpath) =>
       linkpath ? this.app.metadataCache.getFirstLinkpathDest(linkpath, file.path) : null;
 
-    // Table des titres de section portant une ancre de bloc DANS CETTE note :
+    // Table des titres de section portant une ancre de bloc DANS LE DOCUMENT
+    // (note maître et notes incluses) :
     //   anchorId → titre nettoyé de ses décorateurs (« … — [XXXX] », « ^id »),
     // via cleanHeadingTitle() (même normalisation que les rétroliens).
     // Sert à nommer un renvoi [[#^id]] SANS alias par le NOM de la section
-    // référencée plutôt que par l'identifiant brut de l'ancre.
+    // référencée plutôt que par l'identifiant brut de l'ancre. Les
+    // identifiants sont supposés uniques dans le document (à la charge du
+    // rédacteur) : en cas de doublon, la première occurrence l'emporte.
     const anchorHeadingTitles = new Map();
     try {
-      for (const h of this.getAnchoredHeadings(file)) {
-        anchorHeadingTitles.set(h.anchorId, cleanHeadingTitle(h.heading));
+      for (const p of docPaths) {
+        const f = this.app.vault.getAbstractFileByPath(p);
+        if (!f) continue;
+        for (const h of this.getAnchoredHeadings(f)) {
+          if (!anchorHeadingTitles.has(h.anchorId)) {
+            anchorHeadingTitles.set(h.anchorId, cleanHeadingTitle(h.heading));
+          }
+        }
       }
     } catch (e) {
       console.error("[rfa-pdf-export] Titres d'ancres de section indisponibles :", e);
@@ -752,11 +766,19 @@ class PandocTypstExportPlugin extends Plugin {
           // Renvoi vers une ancre de bloc : la cible se termine par #^identifiant
           const blockMatch = targetPart.match(/#\^([A-Za-z0-9_-]+)$/);
           if (blockMatch) {
+            const hash     = targetPart.indexOf("#");
+            const linkpath = (hash > 0 ? targetPart.slice(0, hash) : "").trim();
+            // Le renvoi vise-t-il une note présente dans le PDF ? [[#^id]]
+            // (note courante, maître ou incluse) ou [[note#^id]] vers la note
+            // maître ou une note incluse. Sinon la cible est hors du PDF : pas
+            // de lien, même si un identifiant identique existe ici.
+            const targetsDoc =
+              !linkpath || docPaths.has(resolveVaultFile(linkpath)?.path);
             // Renvoi vers une FIGURE étiquetée (cf. passe 5a-ter) :
             //   • sans alias → @fig-id : Typst génère « Fig. N » (numéro
             //     automatique, lien cliquable, localisé par le modèle) ;
             //   • avec alias → lien cliquable au texte choisi.
-            if (figureLabels.has(blockMatch[1])) {
+            if (targetsDoc && figureLabels.has(blockMatch[1])) {
               if (!aliasPart) return `\`@${blockMatch[1]}\`{=typst}`;
               const figLink = `#link(<${blockMatch[1]}>, ${typstStr(aliasPart)})`;
               const figExpr = REF_LINK_COLOR
@@ -766,23 +788,17 @@ class PandocTypstExportPlugin extends Plugin {
             }
             const slug = refSlug(blockMatch[1]);
             // Texte affiché : alias explicite, sinon — si l'ancre est posée sur
-            // un TITRE de cette note — le NOM de la section (décorateurs retirés),
+            // un TITRE du document — le NOM de la section (décorateurs retirés),
             // sinon nom de note, sinon id brut.
             let display = aliasPart;
             if (!display) {
-              const hash      = targetPart.indexOf("#");
-              const linkpath  = (hash > 0 ? targetPart.slice(0, hash) : "").trim();
-              // L'ancre ne peut désigner une section de CETTE note que si le
-              // renvoi la vise ([[#^id]]) ou nomme explicitement la note courante.
-              const targetsThisNote =
-                !linkpath || resolveVaultFile(linkpath)?.path === file.path;
-              const headingTitle = targetsThisNote
+              const headingTitle = targetsDoc
                 ? anchorHeadingTitles.get(blockMatch[1])
                 : null;
               display = headingTitle || linkpath || blockMatch[1];
             }
             // Lien cliquable seulement si l'ancre existe dans ce document.
-            if (definedRefs.has(slug)) {
+            if (targetsDoc && definedRefs.has(slug)) {
               const linkExpr = `#link(<${slug}>, ${typstStr(display)})`;
               const expr = REF_LINK_COLOR
                 ? `#text(fill: rgb(${typstStr(REF_LINK_COLOR)}))[${linkExpr}]`
@@ -1021,9 +1037,10 @@ class PandocTypstExportPlugin extends Plugin {
   // ── Rétroliens de section : index vault-wide ────────────────────────────
   // Reproduit la logique du plugin « Section Backlinks ».
   //   Clé   : "cheminNote.md#^idAncre"
-  //   Valeur: [{ sourcePath, sectionPath, sectionLine }, …]
+  //   Valeur: [{ sourcePath, sectionPath, sectionLine, linkLine }, …]
   // sectionPath = fil d'Ariane des titres menant au renvoi ; sectionLine = ligne
-  // du titre immédiat contenant le renvoi (coordonnées du fichier SOURCE).
+  // du titre immédiat contenant le renvoi ; linkLine = ligne du renvoi lui-même
+  // (coordonnées du fichier SOURCE).
   buildSectionReferenceIndex() {
     const referencesByKey = new Map();
     const files = this.app.vault.getMarkdownFiles();
@@ -1077,7 +1094,7 @@ class PandocTypstExportPlugin extends Plugin {
 
         const key = `${targetFile.path}#^${anchorId}`;
         const list = referencesByKey.get(key) ?? [];
-        list.push({ sourcePath: f.path, sectionPath, sectionLine });
+        list.push({ sourcePath: f.path, sectionPath, sectionLine, linkLine });
         referencesByKey.set(key, list);
       }
     }
@@ -1101,103 +1118,247 @@ class PandocTypstExportPlugin extends Plugin {
     return anchors;
   }
 
-  // ── Injection des blocs de rétroliens dans le corps Markdown ─────────────
-  // Renvoie `bodyOnly` enrichi de blocs Typst bruts (```{=typst}…```). Opère
-  // sur bodyOnly (frontmatter déjà retiré) : les numéros de ligne du cache sont
-  // traduits via l'offset du frontmatter. Cette passe DOIT précéder les passes
-  // figures/ancres/wikilinks (qui décalent les lignes) — d'où l'appel au §3c.
-  injectSectionBacklinks(bodyOnly, file, rawContent) {
-    if (!INJECT_SECTION_BACKLINKS) return bodyOnly;
+  // ── Inclusions de notes (transclusion) ─────────────────────────────────
+  // Construit le corps du document : la note maître, frontmatter retiré, où
+  // chaque inclusion d'une note Markdown est remplacée par son contenu :
+  //   ![[note]]          → toute la note (sans son frontmatter) ;
+  //   ![[note#Titre]]    → la section (jusqu'au prochain titre de niveau
+  //                        égal ou supérieur), découpée par resolveSubpath()
+  //                        comme le fait Obsidian ;
+  //   ![[note#^id]]      → le bloc ; si l'ancre est posée sur un titre, toute
+  //                        la section de ce titre.
+  // Les inclusions sont dépliées récursivement. Les niveaux de titre de la
+  // note incluse sont CONSERVÉS tels quels (choix éditorial : le rédacteur
+  // reste maître de la structure). Les inclusions d'autres fichiers (images,
+  // PDF…) sont laissées telles quelles aux passes suivantes.
+  //
+  // Retourne { lines, paths } :
+  //   lines : [{ text, path, line }] — chaque ligne avec sa PROVENANCE (note
+  //           et numéro de ligne dans cette note, coordonnées du cache
+  //           Obsidian) ; path = line = null pour les lignes ajoutées ;
+  //   paths : Set des notes dont du contenu figure dans le document.
+  async composeDocument(file, rawContent) {
+    const MAX_DEPTH = 10;
+    const RE_FM = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
+    const fmLineCount = (content) => {
+      const m = content.match(RE_FM);
+      return m ? (m[0].match(/\n/g) || []).length : 0;
+    };
+    const lines = [];
+    const paths = new Set();
+    const pushGen = (text) => lines.push({ text, path: null, line: null });
+    const fail = (msg, raw) => {
+      new Notice(`${msg} : ${raw}`, 6000);
+      pushGen(`*(${msg.toLowerCase()} : ${raw.replace(/^!/, "")})*`);
+    };
 
-    const anchored = this.getAnchoredHeadings(file);
-    if (!anchored.length) return bodyOnly;                 // rien à annoter
+    // Inclut la note `dest` (sous-chemin `sub` éventuel : « #Titre », « #^id »).
+    const include = async (dest, sub, stack, raw) => {
+      const key = dest.path + sub;
+      if (stack.includes(key)) return fail("Inclusion circulaire ignorée", raw);
+      if (stack.length > MAX_DEPTH) return fail("Inclusions trop imbriquées", raw);
+      const content = await this.app.vault.cachedRead(dest);
+      let from = fmLineCount(content), to = Infinity;
+      if (sub) {
+        const cache = this.app.metadataCache.getFileCache(dest);
+        const r = cache ? resolveSubpath(cache, sub) : null;
+        if (!r) return fail("Section introuvable", raw);
+        from = r.start.line;
+        if (r.type === "heading") {
+          to = r.end ? r.end.line : Infinity;
+        } else {
+          to = r.end.line + 1;
+          // Ancre posée sur un titre → la section entière.
+          const hs = cache.headings ?? [];
+          const h = hs.find((x) => x.position.start.line === from);
+          if (h) {
+            const next = hs.find((x) => x.position.start.line > from && x.level <= h.level);
+            to = next ? next.position.start.line : Infinity;
+          }
+        }
+      }
+      await expand(dest, content, from, to, [...stack, key]);
+    };
+
+    // Recopie les lignes [from, to) de la note `f`, en dépliant ses inclusions.
+    const expand = async (f, content, from, to, stack) => {
+      paths.add(f.path);
+      const src = content.split("\n");
+      to = Math.min(to, src.length);
+      let fence = null;                                    // bloc de code en cours
+      for (let i = from; i < to; i++) {
+        const text = src[i];
+        const push = (t) => lines.push({ text: t, path: f.path, line: i });
+        const fm = /^\s*(`{3,}|~{3,})/.exec(text);
+        if (fence) {
+          if (fm && fm[1][0] === fence[0] && fm[1].length >= fence.length) fence = null;
+          push(text);
+          continue;
+        }
+        if (fm) { fence = fm[1]; push(text); continue; }
+
+        let last = 0;
+        for (const m of text.matchAll(/!\[\[([^\]]+)\]\]/g)) {
+          const target = m[1].replace(/\\\|/g, "|").split("|")[0].trim();
+          const hash = target.indexOf("#");
+          const linkpath = hash >= 0 ? target.slice(0, hash) : target;
+          const sub = hash >= 0 ? target.slice(hash) : "";
+          const ext = path.extname(linkpath).toLowerCase();
+          const dest = linkpath
+            ? this.app.metadataCache.getFirstLinkpathDest(linkpath, f.path)
+            : f;                                           // ![[#Titre]] : cette note
+          const isNote = dest ? dest.extension === "md" : (ext === "" || ext === ".md");
+          if (!isNote) continue;                           // image, PDF… : passes suivantes
+          // L'inclusion forme un bloc à part : texte qui la précède et qui la
+          // suit sur la même ligne conservé, séparé par des lignes vides.
+          const before = text.slice(last, m.index);
+          if (before.trim()) push(before);
+          pushGen("");
+          if (dest) await include(dest, sub, stack, m[0]);
+          else fail("Note introuvable", m[0]);
+          pushGen("");
+          last = m.index + m[0].length;
+        }
+        if (last === 0) push(text);
+        else if (text.slice(last).trim()) push(text.slice(last));
+      }
+    };
+
+    await expand(file, rawContent, fmLineCount(rawContent), Infinity, [file.path]);
+    return { lines, paths };
+  }
+
+  // ── Injection des blocs de rétroliens dans le corps du document ──────────
+  // `doc` = lignes du document composé (cf. composeDocument), avec leur
+  // provenance. Renvoie le texte du document enrichi de blocs Typst bruts
+  // (```{=typst}…```). Le document est traité comme s'il avait été rédigé
+  // d'un seul tenant dans la note maître :
+  //   • toute section ancrée (## Titre ^id) du document — note maître ou note
+  //     incluse — reçoit en fin de section la liste des sections qui la
+  //     référencent ;
+  //   • un renvoi situé DANS le document (maître ou inclusion) est un saut
+  //     interne cliquable vers la section du PDF qui le contient, nommée par
+  //     son fil d'Ariane dans le PDF ;
+  //   • un renvoi depuis une note ABSENTE du PDF est affiché en texte.
+  // Cette passe DOIT précéder les passes figures/ancres/wikilinks (qui
+  // décalent les lignes) — d'où l'appel au §3c.
+  injectSectionBacklinks(doc, file) {
+    const text = doc.map((l) => l.text);
+    if (!INJECT_SECTION_BACKLINKS) return text.join("\n");
+
+    const masterName = file.basename;
+    const posKey = (p, l) => `${p}\u0000${l}`;
+    const docIndex = new Map();                            // provenance → index (1re occurrence)
+    doc.forEach((l, i) => {
+      if (l.path !== null && !docIndex.has(posKey(l.path, l.line))) {
+        docIndex.set(posKey(l.path, l.line), i);
+      }
+    });
+    const findIdx = (p, l) => docIndex.get(posKey(p, l));
+
+    // Titres et sections ancrées du document, en coordonnées du document.
+    const headings = [];                                   // [{ idx, level, title }]
+    const anchored = [];                                   // [{ idx, key }]
+    for (const p of new Set(doc.map((l) => l.path).filter((p) => p !== null))) {
+      const f = this.app.vault.getAbstractFileByPath(p);
+      const cache = f && this.app.metadataCache.getFileCache(f);
+      if (!cache) continue;
+      for (const h of cache.headings ?? []) {
+        const idx = findIdx(p, h.position.start.line);
+        if (idx !== undefined) {
+          headings.push({ idx, level: h.level, title: cleanHeadingTitle(h.heading) });
+        }
+      }
+      for (const a of this.getAnchoredHeadings(f)) {
+        const idx = findIdx(p, a.line);
+        if (idx !== undefined) anchored.push({ idx, key: `${p}#^${a.anchorId}` });
+      }
+    }
+    if (!anchored.length) return text.join("\n");         // rien à annoter
+    headings.sort((a, b) => a.idx - b.idx);
 
     const index = this.buildSectionReferenceIndex();
 
-    const cache = this.app.metadataCache.getFileCache(file);
-    const headingLines = (cache?.headings ?? [])
-      .map((h) => h.position.start.line)
-      .sort((a, b) => a - b);
-
-    // Offset frontmatter : nb de lignes retirées en tête (cache → bodyOnly).
-    const fmMatch = rawContent.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/);
-    const fmOffset = fmMatch ? (fmMatch[0].match(/\n/g) || []).length : 0;
+    // Section du PDF contenant la ligne `idx` : titre immédiat (ou null) et
+    // fil d'Ariane des titres du DOCUMENT qui y mènent.
+    const sectionAt = (idx) => {
+      let k = -1;
+      for (let i = 0; i < headings.length && headings[i].idx <= idx; i++) k = i;
+      if (k === -1) return { idx: null, path: masterName };
+      const chain = [headings[k].title];
+      let level = headings[k].level;
+      for (let i = k - 1; i >= 0 && level > 1; i--) {
+        if (headings[i].level < level) { chain.unshift(headings[i].title); level = headings[i].level; }
+      }
+      return { idx: headings[k].idx, path: chain.join(" > ") };
+    };
 
     // Helpers Typst locaux (cette passe s'exécute avant ceux de exportFile).
     const typstStr = (s) =>
       '"' + String(s).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-    const secSlug = (src, line) =>
-      "sec-" + String(`${src}:${line}`).toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
-    const lines = bodyOnly.split("\n");
     const inserts = new Map();                             // idx → { before:[], after:[] }
-    const addInsert = (idx, text, where) => {
-      idx = Math.max(0, Math.min(idx, lines.length));
+    const addInsert = (idx, t, where) => {
+      idx = Math.max(0, Math.min(idx, text.length));
       const cur = inserts.get(idx) || { before: [], after: [] };
-      cur[where].push(text);
+      cur[where].push(t);
       inserts.set(idx, cur);
     };
 
-    // Labels de section (même note) émis à la demande, dédupliqués.
+    // Labels de section émis à la demande, dédupliqués. Section sans titre
+    // (renvoi placé avant le premier titre) → début du document.
     const labeled = new Set();
-    const ensureSameNoteLabel = (targetLine) => {
-      const slug = secSlug(file.path, targetLine);
+    const ensureLabel = (secIdx) => {
+      const slug = secIdx === null ? "sec-top" : `sec-${secIdx}`;
       if (labeled.has(slug)) return slug;
       labeled.add(slug);
-      const bodyIdx = targetLine - fmOffset;
       const raw = "```{=typst}\n#metadata(none)<" + slug + ">\n```";
-      if (targetLine === 0 || bodyIdx < 0) addInsert(0, raw, "before");
-      else addInsert(bodyIdx, raw, "after");              // juste sous le titre cible
+      if (secIdx === null) addInsert(0, raw, "before");
+      else addInsert(secIdx + 1, raw, "before");         // juste sous le titre cible
       return slug;
     };
 
-    for (const h of anchored) {
-      const key = `${file.path}#^${h.anchorId}`;
-      let refs = index.get(key);
+    for (const a of anchored) {
+      const refs = index.get(a.key);
       if (!refs || !refs.length) continue;
 
-      // Dédupliquer (source, ligne) puis trier pour un rendu stable.
-      const seen = new Set();
-      refs = refs
-        .filter((r) => {
+      // Renvois DANS le document → une entrée par section du PDF ; renvois
+      // d'une note absente du PDF → une entrée par (note, section) source.
+      const internal = new Map();                          // slug → { order, path }
+      const external = new Map();                          // clé → ref
+      for (const r of refs) {
+        const linkIdx = findIdx(r.sourcePath, r.linkLine);
+        if (linkIdx !== undefined) {
+          const sec = sectionAt(linkIdx);
+          const slug = ensureLabel(sec.idx);
+          if (!internal.has(slug)) internal.set(slug, { order: sec.idx ?? -1, path: sec.path });
+        } else if (BACKLINK_INCLUDE_EXTERNAL) {
           const k = `${r.sourcePath}::${r.sectionLine}`;
-          if (seen.has(k)) return false;
-          seen.add(k);
-          return true;
-        })
-        // Renvois d'une AUTRE note : leur cible n'est pas dans ce PDF. Selon le
-        // réglage, on les affiche en texte (informatif) ou on les masque.
-        .filter((r) => BACKLINK_INCLUDE_EXTERNAL || r.sourcePath === file.path)
-        .sort((a, b) =>
-          a.sourcePath.localeCompare(b.sourcePath) || a.sectionLine - b.sectionLine);
-
-      if (!refs.length) continue;
-
-      const items = refs.map((r) => {
-        const noteName = r.sourcePath.split("/").pop().replace(/\.md$/i, "");
-        const titleStr = typstStr(r.sectionPath || noteName);
-        const noteStr = typstStr(noteName);
-
-        let entry;
-        if (r.sourcePath === file.path) {
-          // Même note → SAUT INTERNE cliquable vers la section source.
-          const slug = ensureSameNoteLabel(r.sectionLine);
-          const linkExpr = `#link(<${slug}>, ${titleStr})`;
-          const colored = BACKLINK_LINK_COLOR
-            ? `#text(fill: rgb(${typstStr(BACKLINK_LINK_COLOR)}))[${linkExpr}]`
-            : linkExpr;
-          entry = colored;
-        } else {
-          // Autre note → texte simple (aucun lien : la cible n'est pas ici).
-          entry = `#text(${titleStr})`;
+          if (!external.has(k)) external.set(k, r);
         }
-        return `[${entry} #text(fill: luma(55%))[— #emph(${noteStr})]]`;
-      });
+      }
+
+      const items = [];
+      for (const [slug, e] of [...internal].sort((x, y) => x[1].order - y[1].order)) {
+        const linkExpr = `#link(<${slug}>, ${typstStr(e.path)})`;
+        const colored = BACKLINK_LINK_COLOR
+          ? `#text(fill: rgb(${typstStr(BACKLINK_LINK_COLOR)}))[${linkExpr}]`
+          : linkExpr;
+        items.push(`[${colored} #text(fill: luma(55%))[— #emph(${typstStr(masterName)})]]`);
+      }
+      const ext = [...external.values()].sort((x, y) =>
+        x.sourcePath.localeCompare(y.sourcePath) || x.sectionLine - y.sectionLine);
+      for (const r of ext) {
+        // Autre note → texte simple (aucun lien : la cible n'est pas ici).
+        const noteName = r.sourcePath.split("/").pop().replace(/\.md$/i, "");
+        items.push(`[#text(${typstStr(r.sectionPath || noteName)}) ` +
+          `#text(fill: luma(55%))[— #emph(${typstStr(noteName)})]]`);
+      }
+      if (!items.length) continue;
 
       const label =
-        refs.length > 1
-          ? `↩ Référencé par ${refs.length} sections`
+        items.length > 1
+          ? `↩ Référencé par ${items.length} sections`
           : "↩ Référencé par 1 section";
 
       const block =
@@ -1211,24 +1372,20 @@ class PandocTypstExportPlugin extends Plugin {
         "]\n" +
         "```";
 
-      // À la fin de la section : juste avant le prochain titre (tous niveaux),
-      // ou en fin de document — comme le fait le plugin à l'écran.
-      const next = headingLines.find((l) => l > h.line);
-      if (next === undefined) addInsert(lines.length, block, "before");
-      else addInsert(next - fmOffset, block, "before");
+      // À la fin de la section : juste avant le prochain titre du DOCUMENT
+      // (tous niveaux), ou en fin de document — comme à l'écran.
+      const next = headings.find((h) => h.idx > a.idx);
+      addInsert(next ? next.idx : text.length, block, "before");
     }
 
-    if (!inserts.size) return bodyOnly;
+    if (!inserts.size) return text.join("\n");
 
     const out = [];
-    for (let i = 0; i < lines.length; i++) {
+    for (let i = 0; i <= text.length; i++) {
       const ins = inserts.get(i);
       if (ins) for (const t of ins.before) out.push("", t, "");
-      out.push(lines[i]);
-      if (ins) for (const t of ins.after) out.push("", t, "");
+      if (i < text.length) out.push(text[i]);
     }
-    const tail = inserts.get(lines.length);
-    if (tail) for (const t of tail.before) out.push("", t, "");
     return out.join("\n");
   }
 
