@@ -50,13 +50,17 @@ const BACKLINK_LINK_COLOR        = "#1a5fb4";  // "" → pas de couleur.
 //             positionnels, dans l'ordre attendu par la fonction Typst.
 //   - titleProps (facultatif) : propriétés utilisées pour nommer le PDF de sortie
 //             (par défaut : `props`).
+//   - rebaseHeadings (facultatif) : true → les titres sont décalés pour que le
+//             plus haut niveau présent dans le document devienne « # »
+//             (ex. une note qui commence à « ## » : ## → #, ### → ##…).
 //
 // Le plugin génère alors automatiquement l'appel :
 //     #show: doc => fn(prop1, prop2, …, doc)
 //
 // Ce registre n'est PAS exposé dans les réglages : il est figé dans le plugin.
 // Pour ajouter un type, ajoutez une entrée ci-dessous (clé = valeur de `type`,
-// en minuscules) et créez le fichier modèle correspondant dans modele/.
+// en minuscules, espaces remplacés par « _ », sans accents) et créez le
+// fichier modèle correspondant dans modele/.
 const NOTE_TYPES = {
   // Compte rendu → compte_rendu(projet, titre, sous_titre, version, statut, date, doc)
   // L'ordre de `props` doit correspondre EXACTEMENT à l'ordre des paramètres
@@ -87,6 +91,17 @@ const NOTE_TYPES = {
     fn        : "specifications_generales",
     props     : ["projet", "sujet", "titre", "sous_titre", "version", "statut", "date"],
     titleProps: ["titre", "version"],
+  },
+
+  // Fragment de spécification : même rendu que les spécifications générales,
+  // mais la note est un extrait (souvent rédigé à partir de « ## ») : ses
+  // titres sont remontés pour que le premier niveau soit « # ».
+  fragment_de_specification: {
+    model         : "specifications_generales.typ",
+    fn            : "specifications_generales",
+    props         : ["projet", "sujet", "titre", "sous_titre", "version", "statut", "date"],
+    titleProps    : ["titre", "version"],
+    rebaseHeadings: true,
   },
   
   // ───── À COMPLÉTER : ajoutez ici vos autres types de notes ─────
@@ -310,9 +325,11 @@ class PandocTypstExportPlugin extends Plugin {
     if (!vars.version) vars.version = "1.0";     // défaut historique
 
     // ── 3a. Déterminer le type de note et le modèle Typst associé ────────
-    // Normalisation : minuscules + espaces remplacés par « _ »
-    // (ainsi « Compte rendu » dans le frontmatter correspond à la clé « compte_rendu »).
-    const typeKey = String(meta.type || "").trim().toLowerCase().replace(/\s+/g, "_");
+    // Normalisation : minuscules, espaces remplacés par « _ », accents retirés
+    // (ainsi « Compte rendu » correspond à la clé « compte_rendu », et
+    // « Fragment de spécification » à « fragment_de_specification »).
+    const typeKey = String(meta.type || "").trim().toLowerCase().replace(/\s+/g, "_")
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     const spec    = NOTE_TYPES[typeKey] || NOTE_TYPES._default;
 
     // ── 3b. Corps du document : frontmatter retiré, inclusions dépliées ──
@@ -896,6 +913,29 @@ class PandocTypstExportPlugin extends Plugin {
     // appréciable : le .typ reste dans tmpDir et devient un artefact de débogage.
     const tmpTyp = path.join(tmpDir, "document.typ");
 
+    // Réindexation des titres (types à `rebaseHeadings`) : Pandoc décale tous
+    // les titres (--shift-heading-level-by) pour que le plus haut niveau
+    // présent dans le document (inclusions comprises) devienne « # ». Le
+    // niveau est relevé sur les titres ATX hors blocs de code ; Pandoc, lui,
+    // n'applique le décalage qu'aux vrais titres.
+    const headingShiftArgs = [];
+    if (spec.rebaseHeadings) {
+      let minLevel = 7, fence = null;
+      for (const line of bodyResolved.split("\n")) {
+        const fm = /^\s*(`{3,}|~{3,})/.exec(line);
+        if (fence) {
+          if (fm && fm[1][0] === fence[0] && fm[1].length >= fence.length) fence = null;
+          continue;
+        }
+        if (fm) { fence = fm[1]; continue; }
+        const h = /^ {0,3}(#{1,6})(?:[ \t]|$)/.exec(line);
+        if (h) minLevel = Math.min(minLevel, h[1].length);
+      }
+      if (minLevel > 1 && minLevel < 7) {
+        headingShiftArgs.push(`--shift-heading-level-by=-${minLevel - 1}`);
+      }
+    }
+
     const pandocArgs = [
       tmpMd,                   // fichier source SANS frontmatter
       "--wrap=none",
@@ -910,6 +950,7 @@ class PandocTypstExportPlugin extends Plugin {
 	   //   plugin ne dépend de ces identifiants de titre.
 	   "--from", "markdown-citations-yaml_metadata_block-auto_identifiers",
       "-t", "typst",
+      ...headingShiftArgs,
       `--template=${tmpTemplate}`,
       ...luaArgs,
       "-o", tmpTyp,
