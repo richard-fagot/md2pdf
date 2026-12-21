@@ -241,7 +241,7 @@ class PandocTypstExportPlugin extends Plugin {
     // Commande via palette
     this.addCommand({
       id   : "export-pdf-pandoc-typst",
-      name : "Exporter en PDF (Pandoc + Typst)",
+      name : "Générer le PDF",
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
         if (file && file.extension === "md") {
@@ -258,7 +258,7 @@ class PandocTypstExportPlugin extends Plugin {
         if (file && file.extension === "md") {
           menu.addItem((item) => {
             item
-              .setTitle("Exporter en PDF (Pandoc + Typst)")
+              .setTitle("Générer le PDF")
               .setIcon("file-down")
               .onClick(() => this.exportFile(file));
           });
@@ -278,6 +278,27 @@ class PandocTypstExportPlugin extends Plugin {
       return;
     }
     await this.exportFile(file);
+  }
+
+  // ── Dialogue « Enregistrer sous » ───────────────────────────────────────
+  // Renvoie le chemin choisi, ou null si l'utilisateur annule.
+  async askOutputFile(defaultPath) {
+    const electron = require("electron");
+    let dialog = electron.remote && electron.remote.dialog;
+    if (!dialog) {
+      try { dialog = require("@electron/remote").dialog; } catch (e) { /* indisponible */ }
+    }
+    if (!dialog) {
+      new Notice("Sélecteur de fichier indisponible : PDF enregistré à l'emplacement par défaut.");
+      return defaultPath;
+    }
+    const res = await dialog.showSaveDialog({
+      title      : "Générer le PDF",
+      defaultPath,
+      filters    : [{ name: "PDF", extensions: ["pdf"] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    return /\.pdf$/i.test(res.filePath) ? res.filePath : res.filePath + ".pdf";
   }
 
   // ── Cœur de l'export ────────────────────────────────────────────────────
@@ -310,14 +331,6 @@ class PandocTypstExportPlugin extends Plugin {
     const noteDir    = path.dirname(notePath);
     const baseName   = file.basename;   // sans extension
 
-    // Répertoire de sortie du PDF. Calculé tôt car il sert aussi de point de
-    // référence pour les liens RELATIFS vers les annexes (cf. §5c) : ces liens
-    // doivent rester valides quand le PDF et les annexes sont livrés ensemble
-    // en conservant la même arborescence.
-    const outputDir = this.settings.outputDir
-      ? this.settings.outputDir
-      : noteDir;
-
     // ── 3. Dictionnaire de valeurs (frontmatter + valeurs calculées) ─────
     const vars = Object.assign({}, meta);
     vars.titre = meta.titre || baseName;        // défaut = nom du fichier
@@ -331,6 +344,21 @@ class PandocTypstExportPlugin extends Plugin {
     const typeKey = String(meta.type || "").trim().toLowerCase().replace(/\s+/g, "_")
       .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     const spec    = NOTE_TYPES[typeKey] || NOTE_TYPES._default;
+
+    // ── 3a'. Choix du fichier de sortie par l'utilisateur ────────────────
+    // Nom proposé construit à partir des propriétés du type ; le dialogue
+    // s'ouvre dans le répertoire défini dans les paramètres (à défaut, celui
+    // de la note). Fait tôt car le répertoire choisi sert aussi de point de
+    // référence pour les liens RELATIFS vers les annexes (cf. §5c).
+    const sanitize = (s) => String(s).replace(/[\\/:*?"<>|]/g, "_").trim();
+    const titleProps = spec.titleProps || spec.props;
+    const outputName =
+      titleProps.map(p => vars[p]).filter(Boolean).map(sanitize).join(" - ")
+      || sanitize(baseName);
+    const defaultDir = this.settings.outputDir || noteDir;
+    const outputFile = await this.askOutputFile(path.join(defaultDir, `${outputName}.pdf`));
+    if (!outputFile) return;   // annulé par l'utilisateur
+    const outputDir = path.dirname(outputFile);
 
     // ── 3b. Corps du document : frontmatter retiré, inclusions dépliées ──
     // Pandoc injecte automatiquement title/subtitle/date dans $body$ quand
@@ -879,16 +907,7 @@ class PandocTypstExportPlugin extends Plugin {
       return;
     }
 
-    // ── 7. Déterminer le fichier de sortie ───────────────────────────────
-    // (outputDir est désormais calculé plus haut, cf. §3.)
-
-    // Construire le nom de fichier à partir des propriétés du type
-    const sanitize = (s) => String(s).replace(/[\\/:*?"<>|]/g, "_").trim();
-    const titleProps = spec.titleProps || spec.props;
-    const outputName =
-      titleProps.map(p => vars[p]).filter(Boolean).map(sanitize).join(" - ")
-      || sanitize(baseName);
-    const outputFile = path.join(outputDir, `${outputName}.pdf`);
+    // ── 7. Fichier de sortie : choisi par l'utilisateur, cf. §3a'. ───────
 
     // ── 8. Construire la commande Pandoc ─────────────────────────────────
     // Filtres Lua : callouts.lua (callouts Obsidian) + checkbox-preserve.lua (cases à cocher)
@@ -1668,7 +1687,7 @@ class PandocTypstSettingTab extends PluginSettingTab {
     // ── Répertoire de sortie ───────────────────────────────────────────────
     new Setting(containerEl)
       .setName("Répertoire de sortie")
-      .setDesc("Où enregistrer le PDF généré. Laissez vide pour utiliser le même répertoire que la note.")
+      .setDesc("Répertoire dans lequel s'ouvre le sélecteur de fichier lors de la génération du PDF. Laissez vide pour utiliser le répertoire de la note.")
       .addText(text =>
         text
           .setPlaceholder("C:\\Users\\moi\\Documents\\pdf")
@@ -1719,7 +1738,7 @@ titre: Mon document
 sous_titre: Description courte
 version: "1.2"
 ---</pre>
-      <p>Puis clic droit sur la note → <strong>Exporter en PDF (Pandoc + Typst)</strong>,
+      <p>Puis clic droit sur la note → <strong>Générer le PDF</strong>,
       ou utilisez la palette de commandes.</p>
       <p>La date est toujours remplacée par la date du jour.</p>
     `;
