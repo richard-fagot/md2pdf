@@ -232,6 +232,179 @@ function cleanHeadingTitle(raw) {
   return t.trim();
 }
 
+// ─── Lignes vides autour des blocs ───────────────────────────────────────────
+// Obsidian reconnaît un titre, une liste, un tableau, un callout… même collé au
+// texte voisin ; Pandoc, lui, exige une ligne vide, faute de quoi le bloc est
+// fondu dans le paragraphe. ensureBlankLines() ajoute les lignes manquantes
+// avant et après : titres, listes, tableaux, callouts et citations, blocs de
+// code, images et inclusions seules sur leur ligne, séparateurs (---), notes de
+// bas de page ([^1]: …). Elle s'applique aussi à l'intérieur des callouts et
+// des éléments de liste.
+//
+// Ne sont jamais modifiés : les lignes consécutives d'un paragraphe, l'intérieur
+// des blocs de code et des formules $$…$$, les éléments successifs d'une liste
+// (une ligne vide entre eux l'aérerait). Une liste numérotée collée à un
+// paragraphe n'est reconnue que si elle commence par 1 (règle d'Obsidian) :
+// une phrase coupée avant « 2024. » n'est pas une liste.
+const RE_FENCE    = /^\s*(`{3,}(?!.*`)|~{3,})/;
+const RE_ATX      = /^ {0,3}#{1,6}(?:\s|$)/;
+const RE_SETEXT   = /^ {0,3}(?:-{3,}|={3,})\s*$/;
+const RE_RULE     = /^ {0,3}(?:-{3,}|\*{3,}|_{3,}|-(?:[ \t]+-){2,}|\*(?:[ \t]+\*){2,}|_(?:[ \t]+_){2,})\s*$/;
+const RE_QUOTE    = /^ {0,3}>[ \t]?/;
+const RE_CALLOUT  = /^\[![^\]]+\]/;
+const RE_ITEM     = /^ {0,3}(?:[-*+]|(\d{1,9})[.)])(?:[ \t]+|\s*$)/;
+const RE_FOOTNOTE = /^ {0,3}\[\^[^\]\s]+\]:[ \t]*/;
+const RE_TABLE_DELIM = /^ {0,3}(?=.*\|)\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+const RE_EMBEDS   =
+  /^ {0,3}(?:(?:!\[\[[^\]]+\]\]|!\[[^\]]*\]\([^)]*\)(?:\{[^}]*\})?)\s*)+(?:\^[A-Za-z0-9_-]+\s*)?$/;
+
+/** Suit l'ouverture / la fermeture des blocs de code, ligne après ligne.
+ *  `fence` = délimiteur du bloc en cours, ou null. */
+function nextFence(fence, text) {
+  if (!fence) {
+    const m = RE_FENCE.exec(text);
+    return m ? m[1] : null;
+  }
+  const t = text.trim();
+  const closes = t.length >= fence.length && t === fence[0].repeat(t.length);
+  return closes ? null : fence;
+}
+
+function ensureBlankLines(markdown) {
+  const lines = markdown.split("\n").map((text) => ({ pre: "", text }));
+  return spaceBlocks(lines, false).map((l) => l.pre + l.text).join("\n");
+}
+
+/** `lines` = [{ pre, text }] : `pre` est le préfixe du conteneur (« > », puce,
+ *  retrait), `text` le contenu à analyser. `inItem` : élément de liste. */
+function spaceBlocks(lines, inItem) {
+  const isBlank = (i) => i >= lines.length || !lines[i].text.trim();
+  const isTable = (i) =>
+    i + 1 < lines.length && lines[i].text.includes("|") &&
+    !/^(?: {4}|\t)/.test(lines[i].text) && RE_TABLE_DELIM.test(lines[i + 1].text);
+
+  // Type du bloc commençant à la ligne i ; null = texte de paragraphe.
+  const blockAt = (i, afterText) => {
+    const t = lines[i].text;
+    if (/^(?: {4}|\t)/.test(t)) return null;      // code indenté ou suite de texte
+    if (RE_FENCE.test(t))    return "fence";
+    if (RE_ATX.test(t))      return "heading";
+    if (RE_RULE.test(t))     return "rule";
+    if (RE_QUOTE.test(t))    return "quote";
+    if (RE_FOOTNOTE.test(t)) return "footnote";
+    const item = RE_ITEM.exec(t);
+    if (item) {
+      const interrupts = t.slice(item[0].length).trim() && (!item[1] || Number(item[1]) === 1);
+      if (!afterText || interrupts) return "list";
+    }
+    if (isTable(i))          return "table";
+    if (RE_EMBEDS.test(t))   return "embed";
+    return null;
+  };
+
+  // Sépare un préfixe de `n` caractères du contenu de la ligne.
+  const shift = (l, n) => ({ pre: l.pre + l.text.slice(0, n), text: l.text.slice(n) });
+  // Nombre de caractères de retrait couvrant au plus `width` colonnes.
+  const indentLength = (t, width) => {
+    let n = 0, col = 0;
+    while (col < width && (t[n] === " " || t[n] === "\t")) {
+      col += t[n] === "\t" ? 4 - (col % 4) : 1;
+      n++;
+    }
+    return n;
+  };
+
+  // Lit un élément de liste / une note de bas de page : sa première ligne, puis
+  // les lignes en retrait. Renvoie l'index suivant.
+  const readItem = (i, markerLength, width, out) => {
+    const body = [shift(lines[i], markerLength)];
+    let fence = nextFence(null, body[0].text.replace(/^(?:\s*(?:[-*+]|\d{1,9}[.)])[ \t]+)+/, ""));
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      const t = lines[j].text;
+      if (!fence) {
+        if (isBlank(j)) {
+          // Lignes vides : dans l'élément seulement si la suite est en retrait.
+          let k = j;
+          while (k < lines.length && isBlank(k)) k++;
+          if (k >= lines.length || !/^(?: {2}|\t)/.test(lines[k].text)) break;
+        } else if (!/^[ \t]/.test(t)) break;
+        else if (RE_ITEM.test(t) && /^ */.exec(t)[0].length < Math.min(width, 2)) break;
+      }
+      fence = nextFence(fence, t);
+      body.push(shift(lines[j], indentLength(t, width)));
+    }
+    out.push(...spaceBlocks(body, true));
+    return j;
+  };
+
+  const out = [];
+  let prev = null;                                 // bloc précédent, si adjacent
+  let i = 0;
+  while (i < lines.length) {
+    if (isBlank(i)) { out.push(lines[i++]); prev = null; continue; }
+
+    let kind = blockAt(i, prev === "text") || "text";
+    // Titre souligné (=== ou ---) : la ligne de texte et son soulignement.
+    if (kind === "text" && i + 1 < lines.length && RE_SETEXT.test(lines[i + 1].text)) {
+      kind = "setext";
+    }
+
+    const together =
+      prev === null ||
+      (prev === kind && (kind === "text" || kind === "list" || kind === "footnote")) ||
+      (inItem && prev === "text" && kind === "list");   // sous-liste
+    if (!together) out.push({ pre: lines[i].pre.trimEnd(), text: "" });
+    prev = kind;
+
+    if (kind === "fence") {
+      let fence = null;
+      do {
+        fence = nextFence(fence, lines[i].text);
+        out.push(lines[i++]);
+      } while (fence && i < lines.length);
+    } else if (kind === "quote") {
+      const body = [];
+      let fence = null;
+      for (; i < lines.length; i++) {
+        const m = RE_QUOTE.exec(lines[i].text);
+        if (!m) break;
+        const l = shift(lines[i], m[0].length);
+        // « > [!type] » collé au callout précédent : c'est un nouveau callout.
+        if (!fence && body.length && RE_CALLOUT.test(l.text)) break;
+        fence = nextFence(fence, l.text);
+        body.push(l);
+      }
+      out.push(...spaceBlocks(body, false));
+    } else if (kind === "list") {
+      const marker = RE_ITEM.exec(lines[i].text)[0];
+      i = readItem(i, marker.length, marker.trimEnd().length + 1, out);
+    } else if (kind === "footnote") {
+      i = readItem(i, RE_FOOTNOTE.exec(lines[i].text)[0].length, 4, out);
+    } else if (kind === "table") {
+      const piped = /^\s*\|/.test(lines[i].text);
+      out.push(lines[i++], lines[i++]);
+      while (!isBlank(i) && (piped ? /^\s*\|/.test(lines[i].text)
+                                   : lines[i].text.includes("|") && !blockAt(i, true))) {
+        out.push(lines[i++]);
+      }
+    } else if (kind === "setext") {
+      out.push(lines[i++], lines[i++]);
+    } else if (kind === "text" && /^\s*\$\$/.test(lines[i].text)) {
+      // Formule : jusqu'au $$ fermant (à défaut, jusqu'à la ligne vide).
+      let open = !lines[i].text.trim().slice(2).includes("$$");
+      out.push(lines[i++]);
+      while (open && !isBlank(i)) {
+        open = !lines[i].text.includes("$$");
+        out.push(lines[i++]);
+      }
+    } else {
+      out.push(lines[i++]);                        // texte, titre, séparateur, image
+    }
+  }
+  return out;
+}
+
 // ─── Plugin principal ─────────────────────────────────────────────────────────
 class PandocTypstExportPlugin extends Plugin {
 
@@ -388,6 +561,11 @@ class PandocTypstExportPlugin extends Plugin {
     } catch (e) {
       console.error("[rfa-pdf-export] Injection des rétroliens impossible :", e);
     }
+
+    // Lignes vides oubliées autour des titres, listes, tableaux, images…
+    // APRÈS les rétroliens, qui s'appuient sur les numéros de ligne d'origine ;
+    // AVANT les figures, qui doivent être seules dans leur paragraphe.
+    bodyNorm = ensureBlankLines(bodyNorm);
 
     // ── 4. Répertoire du template ────────────────────────────────────────
     // Réglage explicite > sous-dossier « modele/ » embarqué > répertoire de la note.
