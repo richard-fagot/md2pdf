@@ -22,6 +22,7 @@ const DEFAULT_SETTINGS = {
   typstPath  : "",          // vide = exécutable embarqué dans le répertoire du plugin
   templateDir: "",          // vide = sous-dossier « modele/ » du plugin (sinon répertoire de la note)
   outputDir  : "",          // vide = même répertoire que la note
+  lastOutputDir: "",        // dernier répertoire choisi dans le sélecteur (mémorisé automatiquement)
   openAfter  : true,
   pdfViewer  : "",          // vide = application par défaut du système
 };
@@ -471,6 +472,12 @@ class PandocTypstExportPlugin extends Plugin {
       filters    : [{ name: "PDF", extensions: ["pdf"] }],
     });
     if (res.canceled || !res.filePath) return null;
+    // Mémoriser le répertoire choisi pour la prochaine génération.
+    const chosenDir = path.dirname(res.filePath);
+    if (chosenDir !== this.settings.lastOutputDir) {
+      this.settings.lastOutputDir = chosenDir;
+      await this.saveSettings();
+    }
     return /\.pdf$/i.test(res.filePath) ? res.filePath : res.filePath + ".pdf";
   }
 
@@ -520,15 +527,19 @@ class PandocTypstExportPlugin extends Plugin {
 
     // ── 3a'. Choix du fichier de sortie par l'utilisateur ────────────────
     // Nom proposé construit à partir des propriétés du type ; le dialogue
-    // s'ouvre dans le répertoire défini dans les paramètres (à défaut, celui
-    // de la note). Fait tôt car le répertoire choisi sert aussi de point de
+    // s'ouvre dans le dernier répertoire choisi s'il existe encore, sinon dans
+    // celui défini dans les paramètres (à défaut, celui de la note).
+    // Fait tôt car le répertoire choisi sert aussi de point de
     // référence pour les liens RELATIFS vers les annexes (cf. §5c).
     const sanitize = (s) => String(s).replace(/[\\/:*?"<>|]/g, "_").trim();
     const titleProps = spec.titleProps || spec.props;
     const outputName =
       titleProps.map(p => vars[p]).filter(Boolean).map(sanitize).join(" - ")
       || sanitize(baseName);
-    const defaultDir = this.settings.outputDir || noteDir;
+    const lastDir    = this.settings.lastOutputDir;
+    const defaultDir = (lastDir && fs.existsSync(lastDir))
+      ? lastDir
+      : (this.settings.outputDir || noteDir);
     const outputFile = await this.askOutputFile(path.join(defaultDir, `${outputName}.pdf`));
     if (!outputFile) return;   // annulé par l'utilisateur
     const outputDir = path.dirname(outputFile);
@@ -1865,13 +1876,14 @@ class PandocTypstSettingTab extends PluginSettingTab {
     // ── Répertoire de sortie ───────────────────────────────────────────────
     new Setting(containerEl)
       .setName("Répertoire de sortie")
-      .setDesc("Répertoire dans lequel s'ouvre le sélecteur de fichier lors de la génération du PDF. Laissez vide pour utiliser le répertoire de la note.")
+      .setDesc("Répertoire dans lequel s'ouvre le sélecteur de fichier à la première génération ; ensuite, le dernier répertoire choisi est proposé. Modifier ce champ réinitialise ce dernier choix. Laissez vide pour utiliser le répertoire de la note.")
       .addText(text =>
         text
           .setPlaceholder("C:\\Users\\moi\\Documents\\pdf")
           .setValue(this.plugin.settings.outputDir)
           .onChange(async (v) => {
             this.plugin.settings.outputDir = v.trim();
+            this.plugin.settings.lastOutputDir = "";
             await this.plugin.saveSettings();
           })
       );
